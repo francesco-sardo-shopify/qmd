@@ -1649,6 +1649,7 @@ export type RankedResult = {
   title: string;
   body: string;
   score: number;
+  chunkPos?: number;          // Character position of matching chunk (from vector search)
 };
 
 export type RRFContributionTrace = {
@@ -3074,6 +3075,10 @@ export function reciprocalRankFusion(
       if (existing) {
         existing.rrfScore += rrfContribution;
         existing.topRank = Math.min(existing.topRank, rank);
+        // Preserve chunkPos from vec results (first one wins)
+        if (result.chunkPos !== undefined && existing.result.chunkPos === undefined) {
+          existing.result = { ...existing.result, chunkPos: result.chunkPos };
+        }
       } else {
         scores.set(result.file, {
           result,
@@ -3817,6 +3822,7 @@ export async function hybridQuery(
         rankedLists.push(vecResults.map(r => ({
           file: r.filepath, displayPath: r.displayPath,
           title: r.title, body: r.body || "", score: r.score,
+          chunkPos: r.chunkPos,
         })));
         rankedListMeta.push({
           source: "vec",
@@ -3837,6 +3843,8 @@ export async function hybridQuery(
 
   // Step 5: Chunk documents, pick best chunk per doc for reranking.
   // Reranking full bodies is O(tokens) — the critical perf lesson that motivated this refactor.
+  // For docs found via vector search, use the vec match position (semantic signal).
+  // For docs found only via FTS, fall back to keyword overlap scoring.
   const queryTerms = query.toLowerCase().split(/\s+/).filter(t => t.length > 2);
   const intentTerms = intent ? extractIntentTerms(intent) : [];
   const docChunkMap = new Map<string, { chunks: { text: string; pos: number }[]; bestIdx: number }>();
@@ -3845,17 +3853,31 @@ export async function hybridQuery(
     const chunks = chunkDocument(cand.body);
     if (chunks.length === 0) continue;
 
-    // Pick chunk with most keyword overlap (fallback: first chunk)
-    // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
     let bestIdx = 0;
-    let bestScore = -1;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkLower = chunks[i]!.text.toLowerCase();
-      let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
-      for (const term of intentTerms) {
-        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
+
+    if (cand.chunkPos !== undefined) {
+      // Vec result: find the chunk that contains the vector match position.
+      // This is a semantic signal — the embedding model already determined
+      // which chunk is closest to the query in meaning.
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkEnd = chunks[i]!.pos + chunks[i]!.text.length;
+        if (cand.chunkPos >= chunks[i]!.pos && cand.chunkPos < chunkEnd) {
+          bestIdx = i;
+          break;
+        }
       }
-      if (score > bestScore) { bestScore = score; bestIdx = i; }
+    } else {
+      // FTS result: fall back to keyword overlap (no vec position available).
+      // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
+      let bestScore = -1;
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkLower = chunks[i]!.text.toLowerCase();
+        let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
+        for (const term of intentTerms) {
+          if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
+        }
+        if (score > bestScore) { bestScore = score; bestIdx = i; }
+      }
     }
 
     docChunkMap.set(cand.file, { chunks, bestIdx });
@@ -4198,6 +4220,7 @@ export async function structuredSearch(
             rankedLists.push(vecResults.map(r => ({
               file: r.filepath, displayPath: r.displayPath,
               title: r.title, body: r.body || "", score: r.score,
+              chunkPos: r.chunkPos,
             })));
             rankedListMeta.push({
               source: "vec",
@@ -4235,17 +4258,29 @@ export async function structuredSearch(
     const chunks = chunkDocument(cand.body);
     if (chunks.length === 0) continue;
 
-    // Pick chunk with most keyword overlap
-    // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
     let bestIdx = 0;
-    let bestScore = -1;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkLower = chunks[i]!.text.toLowerCase();
-      let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
-      for (const term of intentTerms) {
-        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
+
+    if (cand.chunkPos !== undefined) {
+      // Vec result: use the vector match position (semantic signal)
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkEnd = chunks[i]!.pos + chunks[i]!.text.length;
+        if (cand.chunkPos >= chunks[i]!.pos && cand.chunkPos < chunkEnd) {
+          bestIdx = i;
+          break;
+        }
       }
-      if (score > bestScore) { bestScore = score; bestIdx = i; }
+    } else {
+      // FTS result: fall back to keyword overlap
+      // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
+      let bestScore = -1;
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkLower = chunks[i]!.text.toLowerCase();
+        let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
+        for (const term of intentTerms) {
+          if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
+        }
+        if (score > bestScore) { bestScore = score; bestIdx = i; }
+      }
     }
 
     docChunkMap.set(cand.file, { chunks, bestIdx });
